@@ -1,0 +1,231 @@
+name: Examen final - React a OCI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: examen-final-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  quality:
+    name: 01 - Test automatizado y compilacion
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Ejecutar 1 test automatizado de React
+        run: npm test
+      - name: Compilar pagina React
+        env:
+          VITE_COMMIT_SHA: ${{ github.sha }}
+          VITE_BUILD_BRANCH: ${{ github.ref_name }}
+        run: npm run build
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.16.6'
+      - run: terraform -chdir=infra fmt -check
+      - run: terraform -chdir=infra init -backend=false -input=false -lockfile=readonly
+      - run: terraform -chdir=infra validate
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
+      - run: pip install -r scripts/requirements.txt
+      - run: ansible-galaxy collection install -r ansible/requirements.yml
+      - name: Validar Ansible
+        working-directory: ansible
+        run: ansible-playbook -i 'localhost,' playbook.yml --syntax-check
+      - run: docker compose config --quiet
+      - run: bash -n scripts/docker-firewall.sh
+      - name: Mostrar resultado de validacion
+        env:
+          BRANCH: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          printf '### Validacion aprobada\n\n- Framework: React\n- Test automatizado: **1 aprobado**\n- Compilacion: **correcta**\n- Terraform, Ansible y Compose: **validos**\n- Rama: `%s`\n- Commit: `%s`\n' "$BRANCH" "$COMMIT" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: 02 - Construir y publicar en Docker Hub
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+    needs: quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      image: ${{ steps.image.outputs.name }}@${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Comprobar usuario e imagen
+        id: image
+        env:
+          USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          test -n "$USERNAME" || { echo 'Falta DOCKERHUB_USERNAME'; exit 1; }
+          test -n "$TOKEN" || { echo 'Falta DOCKERHUB_TOKEN'; exit 1; }
+          echo "name=$USERNAME/examen-final" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Construir imagen local para verificar
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: examen-final-ci:test
+          build-args: |
+            VITE_COMMIT_SHA=${{ github.sha }}
+            VITE_BUILD_BRANCH=main
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Verificar contenedor antes de publicar
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          trap 'docker rm -f examen-final-ci >/dev/null 2>&1 || true' EXIT
+          docker run -d --name examen-final-ci -p 127.0.0.1:3800:8080 examen-final-ci:test
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:3800/healthz >/dev/null; then break; fi
+            sleep 2
+          done
+          curl --fail --silent http://127.0.0.1:3800/healthz
+          curl --fail --silent http://127.0.0.1:3800/deployment.json | python -c 'import json,os,sys; assert json.load(sys.stdin)["commit"] == os.environ["EXPECTED_SHA"]'
+      - name: Publicar imagen versionada y latest
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ github.sha }}
+            ${{ steps.image.outputs.name }}:latest
+          build-args: |
+            VITE_COMMIT_SHA=${{ github.sha }}
+            VITE_BUILD_BRANCH=main
+          cache-from: type=gha
+          provenance: true
+          sbom: true
+      - name: Mostrar imagen publicada
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          printf '### Docker Hub\n\nImagen publicada: `%s@%s`\n' "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: 03 - Desplegar en OCI y mostrar IP publica
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment:
+      name: production
+      url: ${{ steps.verify.outputs.url }}
+    env:
+      TF_IN_AUTOMATION: 'true'
+      OCI_REGION: ${{ vars.OCI_REGION || 'sa-saopaulo-1' }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+      OCI_COMPARTMENT_OCID: ${{ secrets.OCI_COMPARTMENT_OCID }}
+      SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET || 'examen-final-tfstate' }}
+      ADMIN_SSH_CIDR: ${{ vars.ADMIN_SSH_CIDR }}
+      EXAM_IMAGE: ${{ needs.publish.outputs.image }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.16.6'
+          terraform_wrapper: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
+      - run: pip install -r scripts/requirements.txt
+      - run: ansible-galaxy collection install -r ansible/requirements.yml
+      - name: Preparar credenciales temporales
+        run: |
+          RUNNER_IP=$(curl --fail --silent --show-error --retry 3 https://api.ipify.org)
+          export RUNNER_IP
+          python scripts/prepare-ci.py
+      - name: Preparar bucket privado de estado
+        id: state
+        run: python scripts/bootstrap-state.py
+      - name: Inicializar estado independiente de Terraform
+        env:
+          NAMESPACE: ${{ steps.state.outputs.namespace }}
+          BUCKET: ${{ steps.state.outputs.bucket }}
+        run: >-
+          terraform -chdir=infra init -input=false -lockfile=readonly
+          -backend-config="namespace=$NAMESPACE"
+          -backend-config="bucket=$BUCKET"
+          -backend-config="key=examen-final/production.tfstate"
+          -backend-config="region=$OCI_REGION"
+      - name: Planificar VM nueva
+        run: terraform -chdir=infra plan -input=false -lock-timeout=5m -out=examen.tfplan
+      - name: Crear o actualizar infraestructura del examen
+        run: terraform -chdir=infra apply -input=false -lock-timeout=5m examen.tfplan
+      - name: Obtener IP publica y preparar inventario
+        id: inventory
+        run: python scripts/deploy-vars.py
+      - name: Registrar clave SSH de host en la primera conexion
+        env:
+          VM_IP: ${{ steps.inventory.outputs.ip }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          for attempt in $(seq 1 60); do
+            if ssh-keyscan -T 5 -t ed25519 "$VM_IP" > "$RUNNER_TEMP/exam-host-key" 2>/dev/null && test -s "$RUNNER_TEMP/exam-host-key"; then
+              cat "$RUNNER_TEMP/exam-host-key" >> ~/.ssh/known_hosts
+              exit 0
+            fi
+            sleep 10
+          done
+          echo 'La VM no respondio por SSH'; exit 1
+      - name: Instalar Docker y desplegar con Compose
+        working-directory: ansible
+        run: ansible-playbook -i inventory.ini --private-key "$DEPLOY_SSH_KEY" -e @deploy-vars.json playbook.yml
+      - name: Verificar IP publica y version desplegada
+        id: verify
+        env:
+          VM_IP: ${{ steps.inventory.outputs.ip }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          URL="http://$VM_IP"
+          curl --fail --silent --show-error --retry 5 --retry-delay 5 "$URL/healthz"
+          curl --fail --silent --show-error "$URL/deployment.json" | python -c 'import json,os,sys; assert json.load(sys.stdin)["commit"] == os.environ["EXPECTED_SHA"]'
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "IP PUBLICA: $VM_IP"
+          echo "PAGINA: $URL"
+          printf '### Examen final: automatizacion completada\n\n| Comprobacion | Resultado |\n|---|---|\n| Test automatizado React | 1 aprobado |\n| Imagen Docker Hub | Publicada |\n| Terraform | Infraestructura aplicada |\n| Docker Compose | Contenedor saludable |\n| Acceso publico | HTTP 200 |\n\n**IP publica:** `%s`\n\n[ABRIR PAGINA](%s)\n\n**Commit verificado:** `%s`\n\n**Imagen desplegada:** `%s`\n' "$VM_IP" "$URL" "$EXPECTED_SHA" "$EXAM_IMAGE" >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p evidencias
+          python -c 'import json,os; json.dump({"ip_publica":os.environ["VM_IP"],"url":"http://"+os.environ["VM_IP"],"commit":os.environ["EXPECTED_SHA"],"imagen":os.environ["EXAM_IMAGE"],"test":"1 aprobado","despliegue":"correcto"},open("evidencias/resultado.json","w"),indent=2)'
+      - name: Guardar resultado de automatizacion
+        uses: actions/upload-artifact@v4
+        with:
+          name: resultado-examen-final
+          path: evidencias/resultado.json
+          retention-days: 30
+      - name: Limpiar secretos del runner
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/examen-final-secrets"
+          rm -f ~/.oci/config ansible/deploy-vars.json ansible/inventory.ini infra/examen.tfplan

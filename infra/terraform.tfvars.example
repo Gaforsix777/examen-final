@@ -1,0 +1,4 @@
+region           = "sa-saopaulo-1"
+compartment_ocid = "ocid1.compartment.oc1..REEMPLAZAR"
+ssh_public_key   = "ssh-ed25519 REEMPLAZAR"
+ssh_cidrs        = ["203.0.113.10/32"]

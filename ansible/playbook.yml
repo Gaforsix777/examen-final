@@ -1,0 +1,147 @@
+---
+- name: Configurar y desplegar examen final en una VM nueva
+  hosts: exam
+  become: true
+  gather_facts: false
+  vars:
+    app_dir: /opt/examen-final
+  pre_tasks:
+    - name: Esperar SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 600
+    - name: Esperar inicialización de Ubuntu
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+    - name: Consultar sistema operativo
+      ansible.builtin.setup:
+    - name: Validar Ubuntu 24.04 e imagen inmutable
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.distribution_version == '24.04'
+          - exam_image is match('^[a-z0-9._/-]+@sha256:[a-f0-9]{64}$')
+  tasks:
+    - name: Instalar dependencias, Git y firewall
+      ansible.builtin.apt:
+        name: [ca-certificates, curl, git, ufw, iptables]
+        update_cache: true
+        state: present
+    - name: Crear directorio de llaves de repositorios
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+    - name: Obtener llave oficial de Docker
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: '0644'
+    - name: Configurar repositorio oficial de Docker
+      ansible.builtin.apt_repository:
+        repo: 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable'
+        filename: docker
+        state: present
+    - name: Instalar Docker Engine y Compose
+      ansible.builtin.apt:
+        name: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin]
+        update_cache: true
+        state: present
+    - name: Iniciar Docker
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+    - name: Permitir SSH y HTTP antes del rechazo de OCI
+      ansible.builtin.iptables:
+        chain: INPUT
+        protocol: tcp
+        destination_port: '{{ item }}'
+        jump: ACCEPT
+        action: insert
+        rule_num: 1
+      loop: ['22', '80']
+    - name: Permitir SSH y HTTP en UFW
+      community.general.ufw:
+        rule: allow
+        port: '{{ item }}'
+        proto: tcp
+      loop: ['22', '80']
+    - name: Denegar conexiones entrantes por defecto
+      community.general.ufw:
+        direction: incoming
+        policy: deny
+    - name: Habilitar UFW
+      community.general.ufw:
+        state: enabled
+    - name: Crear directorio de la entrega
+      ansible.builtin.file:
+        path: '{{ app_dir }}'
+        state: directory
+        mode: '0755'
+    - name: Copiar Docker Compose
+      ansible.builtin.copy:
+        src: '{{ playbook_dir }}/../docker-compose.yml'
+        dest: '{{ app_dir }}/docker-compose.yml'
+        mode: '0644'
+    - name: Escribir versión de despliegue
+      ansible.builtin.copy:
+        dest: '{{ app_dir }}/.env'
+        mode: '0644'
+        content: |
+          EXAM_IMAGE={{ exam_image }}
+          HTTP_PORT=80
+    - name: Instalar reglas persistentes de Docker
+      ansible.builtin.copy:
+        src: '{{ playbook_dir }}/../scripts/docker-firewall.sh'
+        dest: /usr/local/sbin/examen-final-firewall
+        mode: '0755'
+      notify: Reiniciar reglas
+    - name: Registrar servicio de firewall
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/examen-final-firewall.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Firewall del examen final
+          After=docker.service ufw.service netfilter-persistent.service
+          Requires=docker.service
+          PartOf=docker.service
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/examen-final-firewall
+          RemainAfterExit=yes
+          [Install]
+          WantedBy=docker.service
+      notify: Reiniciar reglas
+    - name: Habilitar servicio de firewall
+      ansible.builtin.systemd:
+        name: examen-final-firewall
+        enabled: true
+        state: started
+        daemon_reload: true
+    - name: Aplicar las reglas antes del despliegue
+      ansible.builtin.meta: flush_handlers
+    - name: Descargar y ejecutar la imagen publicada
+      ansible.builtin.command:
+        argv: [docker, compose, up, -d, --pull, always, --no-build, --remove-orphans, --wait, --wait-timeout, '180']
+        chdir: '{{ app_dir }}'
+      register: compose_result
+      changed_when: "'Started' in compose_result.stderr or 'Created' in compose_result.stderr or 'Recreated' in compose_result.stderr"
+    - name: Comprobar aplicación desde la VM
+      ansible.builtin.uri:
+        url: http://127.0.0.1/healthz
+        return_content: true
+        status_code: 200
+      register: health
+      retries: 10
+      delay: 5
+      until: health.status == 200
+    - name: Confirmar que responde el examen final
+      ansible.builtin.assert:
+        that: health.json.application == 'examen-final'
+  handlers:
+    - name: Reiniciar reglas
+      ansible.builtin.systemd:
+        name: examen-final-firewall
+        state: restarted
+        daemon_reload: true

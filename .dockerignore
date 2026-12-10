@@ -1,0 +1,14 @@
+.git
+.github
+node_modules
+dist
+infra
+ansible
+scripts
+.secrets
+.tools
+evidencias
+reports
+*.pem
+*.key
+.env*

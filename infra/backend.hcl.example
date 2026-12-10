@@ -1,0 +1,4 @@
+bucket    = "examen-final-tfstate"
+namespace = "NAMESPACE-OCI"
+key       = "examen-final/production.tfstate"
+region    = "sa-saopaulo-1"
